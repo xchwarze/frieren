@@ -30,6 +30,7 @@ Frieren is a framework for running security tools on OpenWrt routers and Single 
 - **[Frieren Modules](https://github.com/xchwarze/frieren-modules)**: Contains community-developed modules based on the `frieren-module-template`. This repository is a resource for users looking to extend the functionality of their Frieren installation with additional features.
 - **[Frieren Release](https://github.com/xchwarze/frieren-release)**: Hosts the installers for deploying precompiled versions of Frieren. This repository is ideal for users who wish to install Frieren quickly and easily without going through the build process.
 - **[Frieren Modules Release](https://github.com/xchwarze/frieren-modules-release)**: Build pipeline for the module catalog — generates the `modules.json` index and the per-module release tarballs that the panel installs from.
+- **[Frieren RAM Bundle](https://github.com/0xn1k5/frieren-ram-bundle)**: Prebuilt RAM-deploy bundle — nginx, php8-fpm, ttyd, frieren and all dependencies as a single tar.gz served via GitHub raw/jsDelivr for `frieren start`.
 
 ## Installation
 
@@ -47,6 +48,38 @@ wget -qO- https://raw.githubusercontent.com/xchwarze/frieren-release/master/inst
 > how to open the panel afterwards, follow the step-by-step, beginner-friendly
 > **[Installation FAQ](FAQ.md)** — it walks you through everything from a clean device to
 > logging in.
+
+### RAM Installation (low-flash devices, no USB port)
+
+For devices where the official installer doesn't fit — tiny flash (e.g. 8 MB
+routers with ~2 MB free overlay and **no USB port** for extroot) — the
+[ram-deploy/](ram-deploy/) toolchain runs the entire stack from RAM (tmpfs)
+instead:
+
+```bash
+# on the router (OpenWrt 23/24.x), as root:
+wget -qO /usr/bin/frieren https://raw.githubusercontent.com/xchwarze/frieren/master/ram-deploy/frieren
+chmod +x /usr/bin/frieren
+
+frieren start     # streams the full bundle into /tmp (~17 MB RAM) and starts it
+frieren status    # panel: http://<router-ip>:5000/  (login = router root password)
+frieren stop      # tear it all down — router returns to stock, RAM reclaimed
+```
+
+Everything runs from tmpfs and is wiped by a reboot **by design** — `frieren start`
+brings the panel back in under a minute. Nothing is installed into flash beyond
+the management script and a handful of symlinks. On-device opkg is never used
+(it OOMs tiny routers), so the bundle is pre-resolved and hosted on
+[GitHub](https://github.com/0xn1k5/frieren-ram-bundle), with an offline mode
+(scp the tarball to `/tmp/frieren-stage.tar.gz`) and a
+[bundle rebuilder](ram-deploy/build-bundle.py) for other devices/architectures.
+Hardware requirements, the full architecture, known pitfalls (opcache's 128 MB
+shm default, tmpfs peaks, busybox wget quirks) and troubleshooting are
+documented in [ram-deploy/README.md](ram-deploy/README.md).
+
+Verified on a TP-Link Archer C20 v5 (MediaTek MT7628AN, 58 MB RAM, 8 MB
+flash) running OpenWrt 24.10.8 — panel, login (`/etc/shadow` auth), module
+catalog and captures all working.
 
 ### Manual Compilation
 
