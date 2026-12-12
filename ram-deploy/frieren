@@ -1,0 +1,215 @@
+#!/bin/sh
+# frieren - Frieren web panel, running entirely from RAM on OpenWrt
+# Built for TP-Link Archer C20 v5 / OpenWrt 24.10.x; should work on any OpenWrt 24.x.
+#
+# Everything (binaries, app, configs) lives in /tmp = RAM.
+# A reboot wipes it - just SSH back in and run: frieren start
+# Only this script (~5KB) persists on flash, in /usr/bin/frieren.
+
+PREFIX=/tmp/frieren
+TARBALL=/tmp/frieren-stage.tar.gz
+BUNDLE_URL="https://raw.githubusercontent.com/0xn1k5/frieren-ram-bundle/main/frieren-stage.tar.gz"
+BUNDLE_URL_MIRROR="https://cdn.jsdelivr.net/gh/0xn1k5/frieren-ram-bundle@main/frieren-stage.tar.gz"
+BUNDLE_URL_ALT="https://github.com/0xn1k5/frieren-ram-bundle/releases/download/v1.0.0/frieren-stage.tar.gz"
+SOCK=/var/run/php8-fpm.sock
+
+lan_ip() {
+    local ip
+    ip=$(uci -q get network.lan.ipaddr 2>/dev/null | cut -d/ -f1)
+    [ -n "$ip" ] || ip="<router-ip>"
+    echo "$ip"
+}
+
+panel_up() {
+    netstat -ltn 2>/dev/null | grep -q ":5000 "
+}
+
+do_start() {
+    if panel_up && [ -S "$SOCK" ]; then
+        echo "Frieren is already running."
+        do_status
+        return 0
+    fi
+
+    AVAIL=$(df -k /tmp 2>/dev/null | awk 'NR==2{print $4}')
+    if [ -n "$AVAIL" ] && [ "$AVAIL" -lt 24576 ]; then
+        echo "WARNING: /tmp has only $((AVAIL / 1024))MB free (want ~24MB for bundle+extract)."
+        echo "         Continuing anyway - kernel can reclaim page cache."
+    fi
+
+    if [ ! -x "$PREFIX/usr/sbin/nginx" ] || [ ! -f "$PREFIX/usr/bin/php8-fpm" ]; then
+        AVAILKB=$(awk '/MemAvailable/{print $2}' /proc/meminfo 2>/dev/null)
+        if [ -n "$AVAILKB" ] && [ "$AVAILKB" -lt 20000 ]; then
+            echo "WARNING: only $((AVAILKB / 1024))MB memory available - deploy may be tight."
+        fi
+        echo "Preparing Frieren bundle (~6.7MB) in RAM..."
+        rm -rf "$PREFIX"
+        mkdir -p "$PREFIX" || { echo "ERROR: cannot create $PREFIX"; return 1; }
+        ok=""
+        verify() {
+            [ -x "$PREFIX/usr/sbin/nginx" ] && [ -f "$PREFIX/usr/bin/php8-fpm" ] \
+            && [ -f "$PREFIX/usr/share/frieren/index.html" ] && [ -f "$PREFIX/etc/php8-fpm.conf" ]
+        }
+        if [ -s "$TARBALL" ]; then
+            echo "Using local bundle $TARBALL (offline mode)"
+            tar -xzf "$TARBALL" -C "$PREFIX" 2>/dev/null
+            if verify; then
+                ok=1
+            else
+                echo "  local bundle incomplete - falling back to download"
+                rm -rf "$PREFIX"
+                mkdir -p "$PREFIX"
+            fi
+        fi
+        if [ -z "$ok" ]; then
+            for url in "$BUNDLE_URL" "$BUNDLE_URL_MIRROR" "$BUNDLE_URL_ALT"; do
+                wget -qO- -T 30 "$url" 2>/dev/null | tar -xzf - -C "$PREFIX" 2>/dev/null
+                if verify; then
+                    ok=1
+                    break
+                fi
+                echo "  source failed, trying next..."
+                rm -rf "$PREFIX"
+                mkdir -p "$PREFIX"
+            done
+        fi
+        if [ -z "$ok" ]; then
+            echo "ERROR: bundle download/extract failed - check router internet,"
+            echo "       or copy a bundle to $TARBALL and run again."
+            return 1
+        fi
+    fi
+
+    mkdir -p /var/log
+    mkdir -p /tmp/nginx-tmp/client_body /tmp/nginx-tmp/fastcgi /tmp/nginx-tmp/proxy /tmp/nginx-tmp/uwsgi /tmp/nginx-tmp/scgi
+    chmod 777 /tmp/nginx-tmp /tmp/nginx-tmp/*
+
+    ln -sfn $PREFIX/usr/share/frieren  /usr/share/frieren
+    ln -sfn $PREFIX/usr/share/zoneinfo /usr/share/zoneinfo
+    ln -sfn $PREFIX/usr/bin/ttyd       /usr/bin/ttyd
+    ln -sfn $PREFIX/usr/lib/php8       /usr/lib/php8
+    ln -sfn $PREFIX/etc/php.ini        /etc/php.ini
+    ln -sfn $PREFIX/etc/php8           /etc/php8
+    cp -f $PREFIX/etc/config/frieren   /etc/config/frieren
+
+    killall nginx php8-fpm ttyd 2>/dev/null
+    sleep 1
+    rm -f /var/run/php8-fpm.pid /var/run/php8-fpm.sock /var/run/nginx.pid
+
+    export LD_LIBRARY_PATH=$PREFIX/usr/lib:$PREFIX/lib:/usr/lib:/lib
+
+    echo -n "Starting php-fpm... "
+    $PREFIX/usr/bin/php8-fpm -y $PREFIX/etc/php8-fpm.conf -g /var/run/php8-fpm.pid -R
+    i=0
+    while [ ! -S "$SOCK" ] && [ $i -lt 20 ]; do sleep 1; i=$((i + 1)); done
+    if [ ! -S "$SOCK" ]; then
+        echo "FAILED"
+        echo "php-fpm log tail:"
+        tail -5 /var/log/php8-fpm.log 2>/dev/null
+        return 1
+    fi
+    echo "OK"
+
+    echo -n "Starting nginx... "
+    $PREFIX/usr/sbin/nginx -c $PREFIX/etc/nginx/nginx.conf
+    sleep 2
+    if ! panel_up; then
+        echo "FAILED"
+        echo "nginx error log tail:"
+        tail -5 /tmp/nginx-error.log 2>/dev/null
+        return 1
+    fi
+    echo "OK"
+
+    echo -n "Testing PHP API... "
+    RESP=$(wget -qO- --header="Content-Type: application/json" --post-data='{}' \
+        http://127.0.0.1:5000/api/index.php 2>/dev/null)
+    case "$RESP" in
+        *Authenticated*) echo "OK (PHP responding)" ;;
+        *) echo "UNEXPECTED: $RESP" ;;
+    esac
+
+    echo
+    echo "=================================================="
+    echo "  Frieren panel:  http://$(lan_ip):5000/"
+    echo "  Login:          root + your router password"
+    echo "  Web terminal:   port 5001 (via Terminal module)"
+    echo "  Stop with:      frieren stop"
+    echo "=================================================="
+    free | head -2
+    df -h /tmp | tail -1
+    return 0
+}
+
+do_stop() {
+    echo "Stopping Frieren..."
+    killall nginx php8-fpm ttyd 2>/dev/null
+    sleep 1
+    rm -rf "$PREFIX" /tmp/nginx-tmp /tmp/task-* 2>/dev/null
+    rm -f /var/run/php8-fpm.pid /var/run/php8-fpm.sock /var/run/nginx.pid 2>/dev/null
+    rm -f /usr/share/frieren /usr/share/zoneinfo /usr/bin/ttyd /usr/lib/php8 \
+          /etc/php.ini /etc/php8 /etc/config/frieren 2>/dev/null
+    echo "Stopped and cleaned (RAM freed):"
+    free | head -2
+    df -h /tmp | tail -1
+}
+
+do_status() {
+    echo "=== frieren status ==="
+    if [ -d "$PREFIX" ]; then
+        echo "bundle:     deployed at $PREFIX"
+    else
+        echo "bundle:     not deployed (run: frieren start)"
+    fi
+    if pgrep -f php8-fpm >/dev/null 2>&1; then
+        echo "php-fpm:    running"
+    else
+        echo "php-fpm:    stopped"
+    fi
+    if pgrep -f "nginx: master" >/dev/null 2>&1; then
+        echo "nginx:      running (port 5000)"
+    else
+        echo "nginx:      stopped"
+    fi
+    if pgrep -f ttyd >/dev/null 2>&1; then
+        echo "ttyd:       running (port 5001)"
+    fi
+    if panel_up; then
+        echo "panel:      http://$(lan_ip):5000/  [login: root + router password]"
+    fi
+    free | head -2
+    df -h /tmp | tail -1
+}
+
+do_help() {
+    cat <<EOF
+frieren - Frieren web panel, running entirely from RAM on OpenWrt
+
+Usage: frieren <command>
+
+  start     Deploy (download bundle on first/cold start) and run the panel
+  stop      Stop services and remove everything from RAM + symlinks
+  restart   stop + start (re-downloads bundle)
+  status    Show what is running, plus memory usage
+  help      This text
+
+Panel:   http://<router-ip>:5000/     login: root + router password
+Notes:
+  - All files live in /tmp (RAM): a reboot wipes them, then just
+    run 'frieren start' again. It streams ~6.7MB from
+    github.com/0xn1k5/frieren-ram-bundle (3 fallback sources).
+  - Offline mode: if /tmp/frieren-stage.tar.gz exists (e.g. you scp'd
+    it from your computer), it is used instead of downloading.
+  - opcache is disabled (its 128MB default shm kills tiny-RAM boxes)
+  - Web terminal (ttyd) is spawned by the panel on port 5001
+EOF
+}
+
+case "$1" in
+    start)   do_start ;;
+    stop)    do_stop ;;
+    restart) do_stop; echo; do_start ;;
+    status)  do_status ;;
+    ""|help|-h|--help) do_help ;;
+    *) echo "Unknown command: $1"; echo; do_help; exit 1 ;;
+esac
